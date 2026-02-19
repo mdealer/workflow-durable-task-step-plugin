@@ -145,10 +145,17 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
     public String getLabel() {
         return label;
     }
-
+    public static String unicodeSubstring(String string, int beginIndex, int endIndex) {
+        int length = endIndex - beginIndex;
+        int[] codePoints = string.codePoints()
+            .skip(beginIndex)
+            .limit(length)
+            .toArray();
+        return new String(codePoints, 0, codePoints.length);
+    }
     @Override public StepExecution start(StepContext context) throws Exception {
         if (this.label != null) {
-            context.get(FlowNode.class).addAction(new LabelAction(StringUtils.left(label, MAX_LABEL_LENGTH)));
+            context.get(FlowNode.class).addAction(new LabelAction(label.length() > MAX_LABEL_LENGTH ? unicodeSubstring(label, 0, MAX_LABEL_LENGTH) : label));
         }
         return new Execution(context, this);
     }
