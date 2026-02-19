@@ -107,7 +107,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
 
     private static final Logger LOGGER = Logger.getLogger(DurableTaskStep.class.getName());
 
-    private static final int MAX_LABEL_LENGTH = 100;
+    private static final int MAX_LABEL_LENGTH = 1000;
 
     private boolean returnStdout;
     private String encoding;
@@ -147,10 +147,17 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
     public String getLabel() {
         return label;
     }
-
+    public static String unicodeSubstring(String string, int beginIndex, int endIndex) {
+        int length = endIndex - beginIndex;
+        int[] codePoints = string.codePoints()
+            .skip(beginIndex)
+            .limit(length)
+            .toArray();
+        return new String(codePoints, 0, codePoints.length);
+    }
     @Override public StepExecution start(StepContext context) throws Exception {
-        if (label != null) {
-            context.get(FlowNode.class).addAction(new LabelAction(label.length() > MAX_LABEL_LENGTH ? label.substring(0, MAX_LABEL_LENGTH) : label));
+        if (this.label != null) {
+            context.get(FlowNode.class).addAction(new LabelAction(label.length() > MAX_LABEL_LENGTH ? unicodeSubstring(label, 0, MAX_LABEL_LENGTH) : label));
         }
         return new Execution(context, this);
     }
