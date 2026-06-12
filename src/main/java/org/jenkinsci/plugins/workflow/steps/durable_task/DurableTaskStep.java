@@ -74,7 +74,7 @@ import org.jenkinsci.plugins.durabletask.DurableTask;
 import org.jenkinsci.plugins.durabletask.Handler;
 import org.jenkinsci.plugins.workflow.FilePathUtils;
 import org.jenkinsci.plugins.workflow.actions.LabelAction;
-import org.jenkinsci.plugins.workflow.flow.FlowExecutionList;
+import org.jenkinsci.plugins.workflow.flow.FlowDurabilityHint;import org.jenkinsci.plugins.workflow.flow.FlowExecutionList;
 import org.jenkinsci.plugins.workflow.flow.FlowExecutionOwner;
 import org.jenkinsci.plugins.workflow.graph.FlowNode;
 import org.jenkinsci.plugins.workflow.log.OutputStreamTaskListener;
@@ -113,6 +113,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
     private String encoding;
     private boolean returnStatus;
     private String label;
+    private boolean isOptimized;
 
     protected abstract DurableTask task();
 
@@ -159,6 +160,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
         if (this.label != null) {
             context.get(FlowNode.class).addAction(new LabelAction(label.length() > MAX_LABEL_LENGTH ? unicodeSubstring(label, 0, MAX_LABEL_LENGTH) : label));
         }
+        this.isOptimized = isOptimized(context);
         return new Execution(context, this);
     }
 
@@ -230,6 +232,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             threadPool = new ScheduledThreadPoolExecutor(25, new NamingThreadFactory(new DaemonThreadFactory(), DurableTaskStep.class.getName()));
             threadPool.setKeepAliveTime(1, TimeUnit.MINUTES);
             threadPool.allowCoreThreadTimeOut(true);
+            threadPool.setRemoveOnCancelPolicy(true);
         }
         return threadPool;
     }
@@ -269,6 +272,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
     @Restricted(NoExternalUse.class)
     public static final class Execution extends AbstractStepExecutionImpl implements Runnable, ExecutionRemotable {
 
+        private static final long MIN_RECURRENCE_PERIOD_OPTIMIZED = 50; // the pipelines run faster in PERFORMANCE_OPTIMIZED, so expect it
         private static final long MIN_RECURRENCE_PERIOD = 250; // ¼s
         private static final long MAX_RECURRENCE_PERIOD = 15000; // 15s
         private static final float RECURRENCE_PERIOD_BACKOFF = 1.2f;
@@ -299,6 +303,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
         private boolean returnStatus; // serialized default is false
         /** Whether we are using the newer push mode. */
         private boolean watching; // serialized default is false
+        private boolean isOptimized;
         /** Only used when {@link #watching}, if after {@link #WATCHING_RECURRENCE_PERIOD} comes around twice {@link #exited} has yet to be called. */
         private transient boolean awaitingAsynchExit;
         /** The first throwable used to stop the task */
@@ -314,6 +319,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
         @Override public boolean start() throws Exception {
             returnStdout = step.returnStdout;
             returnStatus = step.returnStatus;
+            isOptimized = step.isOptimized;
             StepContext context = getContext();
             ws = context.get(FilePath.class);
             if (ws == null) {
@@ -332,7 +338,9 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             }
             Launcher launcher = context.get(Launcher.class);
             launcher.prepareFilterRules(context.get(Run.class), step);
-            LOGGER.log(Level.FINE, "launching task against {0} using {1}", new Object[] {ws.getChannel(), launcher});
+            if (LOGGER.isLoggable(Level.FINEST)) {
+                LOGGER.log(Level.FINEST, "launching task against {0} using {1}", new Object[] {ws.getChannel(), launcher});
+            }
             try {
                 controller = durableTask.launch(context.get(EnvVars.class), ws, launcher, listener);
                 LOGGER.log(Level.FINE, "launched task");
@@ -350,8 +358,12 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                     // and we fall back to polling mode
                 }
             }
-            setupTimer(watching ? WATCHING_RECURRENCE_PERIOD : MIN_RECURRENCE_PERIOD);
+            setupTimer(watching ? WATCHING_RECURRENCE_PERIOD : getMinRecurrencePeriod());
             return false;
+        }
+
+        private long getMinRecurrencePeriod() {
+            return isOptimized ? MIN_RECURRENCE_PERIOD_OPTIMIZED : MIN_RECURRENCE_PERIOD;
         }
 
         private @CheckForNull FilePath getWorkspace() throws IOException, InterruptedException {
@@ -369,7 +381,9 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                         }
                     }
                     removedNodeDiscovered = 0; // something else; reset
-                    LOGGER.log(Level.FINE, "Jenkins is not running, no such node {0}, or it is offline", node);
+                    if (!isOptimized) {
+                        LOGGER.log(Level.FINE, "Jenkins is not running, no such node {0}, or it is offline", node);
+                    }
                     return null;
                 }
                 if (removedNodeDiscovered != 0) {
@@ -399,7 +413,9 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             if (!directory) {
                 throw new AbortException("missing workspace " + remote + " on " + node);
             }
-            LOGGER.log(Level.FINER, "{0} seems to be online so using {1}", new Object[] {node, remote});
+            if (LOGGER.isLoggable(Level.FINEST)) {
+                LOGGER.log(Level.FINEST, "{0} seems to be online so using {1}", new Object[] {node, remote});
+            }
             return ws;
         }
 
@@ -424,7 +440,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             // RequestAbortedException, ChannelClosedException, EOFException, wrappers thereof; InterruptedException if it just takes too long.
             LOGGER.log(Level.FINE, node + " is evidently offline now", x);
             ws = null;
-            recurrencePeriod = MIN_RECURRENCE_PERIOD;
+            recurrencePeriod = getMinRecurrencePeriod();
             offline(x);
         }
 
@@ -441,9 +457,13 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             try {
                 l = context.get(TaskListener.class);
                 if (l != null) {
-                    LOGGER.log(Level.FINEST, "JENKINS-34021: DurableTaskStep.Execution.listener present in {0}", context);
+                    if (!isOptimized) {
+                        LOGGER.log(Level.FINEST, "JENKINS-34021: DurableTaskStep.Execution.listener present in {0}", context);
+                    }
                 } else {
-                    LOGGER.log(Level.WARNING, "JENKINS-34021: TaskListener not available upon request in {0}", context);
+                    if (!isOptimized) {
+                        LOGGER.log(Level.WARNING, "JENKINS-34021: TaskListener not available upon request in {0}", context);
+                    }
                     l = TaskListener.NULL;
                 }
             } catch (Exception x) {
@@ -484,7 +504,9 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                             }
                         }
                         @Override public void close() throws IOException {
-                            LOGGER.log(Level.FINE, "calling close with nl={0}", nl);
+                            if (LOGGER.isLoggable(Level.FINEST)) {
+                                LOGGER.log(Level.FINEST, "calling close with nl={0}", nl);
+                            }
                             if (!nl) {
                                 super.write('\n');
                             }
@@ -600,17 +622,30 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                 return; // agent not yet ready, wait for another day
             }
             TaskListener listener = listener();
+            Launcher l = null;
             try (Timeout timeout = Timeout.limit(REMOTE_TIMEOUT, TimeUnit.SECONDS)) {
+                try {
+                    l = launcher();
+                } catch (IOException x) {
+                    // Node came back online but the build is long gone, stop the loop.
+                    removedNodeDiscovered = 0;
+                    recurrencePeriod = 0;
+                    LOGGER.log(Level.WARNING, "launcher() threw IOException, giving up running on {0}.", new Object[] {node});
+                    return;
+                }
+                final Launcher l2 = l;
                 if (watching) {
-                    Integer exitCode = controller.exitStatus(workspace, launcher(), listener);
+                    Integer exitCode = controller.exitStatus(workspace, l, listener);
                     if (exitCode == null) {
-                        LOGGER.log(Level.FINE, "still running in {0} on {1}", new Object[] {remote, node});
+                        if (LOGGER.isLoggable(Level.FINEST)) {
+                            LOGGER.log(Level.FINEST, "still running in {0} on {1}", new Object[] {remote, node});
+                        }
                     } else if (recurrencePeriod == 0) {
                         LOGGER.fine(() -> "late check in " + remote + " on " + node + " ignored");
                     } else if (awaitingAsynchExit) {
                         recurrencePeriod = 0;
                         listener.getLogger().println("script apparently exited with code " + exitCode + " but asynchronous notification was lost");
-                        handleExit(exitCode, () -> controller.getOutput(workspace, launcher()));
+                        handleExit(exitCode, () -> controller.getOutput(workspace, l2));
                     } else {
                         LOGGER.log(Level.FINE, "exited with {0} in {1} on {2}; expect asynchronous exit soon", new Object[] {exitCode, remote, node});
                         awaitingAsynchExit = true;
@@ -618,18 +653,18 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                 } else { // legacy mode
                         if (controller.writeLog(workspace, listener.getLogger())) {
                             getContext().saveState();
-                            recurrencePeriod = MIN_RECURRENCE_PERIOD; // got output, maybe we will get more soon
+                            recurrencePeriod = getMinRecurrencePeriod(); // got output, maybe we will get more soon
                         } else {
                             recurrencePeriod = Math.min((long) (recurrencePeriod * RECURRENCE_PERIOD_BACKOFF), MAX_RECURRENCE_PERIOD);
                         }
-                        Integer exitCode = controller.exitStatus(workspace, launcher(), listener);
+                        Integer exitCode = controller.exitStatus(workspace, l, listener);
                         if (exitCode == null) {
                             LOGGER.log(Level.FINE, "still running in {0} on {1}", new Object[] {remote, node});
                         } else {
                             if (controller.writeLog(workspace, listener.getLogger())) {
                                 LOGGER.log(Level.FINE, "last-minute output in {0} on {1}", new Object[] {remote, node});
                             }
-                            handleExit(exitCode, () -> controller.getOutput(workspace, launcher()));
+                            handleExit(exitCode, () -> controller.getOutput(workspace, l2));
                             recurrencePeriod = 0;
                             controller.cleanup(workspace);
                         }
@@ -689,7 +724,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
             if ((returnStatus && originalCause == null) || exitCode == 0) {
                 getContext().onSuccess(returnStatus ? exitCode : returnStdout ? new String(output.produce(), StandardCharsets.UTF_8) : null);
             } else {
-                if (returnStdout) {
+                if (returnStdout && LOGGER.isLoggable(Level.FINE)) {
                     _listener().getLogger().write(output.produce()); // diagnostic
                 }
                 if (originalCause != null) {
@@ -711,7 +746,7 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
 
         @Override public void onResume() {
             ws = null; // find it from scratch please
-            setupTimer(MIN_RECURRENCE_PERIOD);
+            setupTimer(getMinRecurrencePeriod());
             // In watch mode, we will quickly enter the check.
             // Then in getWorkspace when ws == null we will start a watch and go back to sleep.
         }
@@ -824,7 +859,25 @@ public abstract class DurableTaskStep extends Step implements EnvVarsFilterableB
                 }
             }
         }
-
     }
-
+    static boolean isOptimized(StepContext c) {
+        if (c != null) {
+            try {
+                FlowNode fn = c.get(FlowNode.class);
+                if (fn == null) {
+                    if (LOGGER.isLoggable(Level.FINE)) {
+                        LOGGER.log(Level.WARNING, "Failed to determine durability hint; no FlowNode.");
+                    }
+                }
+                if (fn != null && fn.getExecution().getDurabilityHint() == FlowDurabilityHint.PERFORMANCE_OPTIMIZED) {
+                  return true;
+                }
+            } catch (Exception e) {
+                if (LOGGER.isLoggable(Level.FINE)) {
+                    LOGGER.log(Level.WARNING, "Failed to determine durability hint due to an exception.", e);
+                }
+            }
+        }
+        return false;
+    }
 }
